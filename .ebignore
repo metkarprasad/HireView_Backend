@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.git/
+.vscode/
+.idea/
+*.log
+sent_emails_log.txt
+test_recording_phase1.js
+test_recording_phase3_backend.js
