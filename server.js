@@ -21,6 +21,7 @@ app.use(cors());
 // Mount Routes
 app.use('/api/auth', require('./routes/authRoutes'));
 app.use('/api/interviews', require('./routes/interviewRoutes'));
+app.use('/api/recordings', require('./routes/recordingRoutes'));
 
 // Root path handler
 app.get('/', (req, res) => {

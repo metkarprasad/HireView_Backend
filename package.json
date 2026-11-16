@@ -20,6 +20,7 @@
   },
   "homepage": "https://github.com/metkarprasad/HireView_Backend#readme",
   "dependencies": {
+    "@supabase/supabase-js": "^2.112.4",
     "axios": "^1.18.1",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",

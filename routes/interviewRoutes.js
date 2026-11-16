@@ -19,6 +19,10 @@ const {
   getEvents,
   getTranscript,
 } = require('../controllers/interviewManagementController');
+const {
+  startRecording,
+  getRecordingByAttempt,
+} = require('../controllers/recordingController');
 
 const { protect } = require('../middleware/auth');
 
@@ -32,6 +36,10 @@ router.post('/:id/complete', completeInterview);
 router.get('/history', getHistory);
 router.get('/analytics/dashboard', getAnalytics);
 router.get('/:id', getInterviewDetails);
+
+// Recording lifecycle endpoints for an interview
+router.post('/:id/recording/start', startRecording);
+router.get('/:id/recording', getRecordingByAttempt);
 
 // Management endpoints
 router.put('/:id/cancel', cancelInterview);
