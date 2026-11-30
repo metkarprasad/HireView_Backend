@@ -3,19 +3,83 @@ const fs = require('fs');
 const path = require('path');
 
 // Configure SMTP transporter if config is present, otherwise configure mock logging fallback
-const hasSmtpConfig = process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS;
+const hasSmtpConfig = Boolean(
+  process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS
+);
 
 let transporter = null;
 if (hasSmtpConfig) {
   transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST,
-    port: parseInt(process.env.SMTP_PORT || '587'),
+    port: parseInt(process.env.SMTP_PORT || '587', 10),
     secure: process.env.SMTP_SECURE === 'true', // true for 465, false for other ports
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
     },
   });
+
+  // Verify SMTP configuration on startup so invalid credentials are surfaced immediately in logs
+  transporter.verify().then(() => {
+    console.log(`[EMAIL READY] SMTP transporter verified (${process.env.SMTP_HOST})`);
+  }).catch((err) => {
+    console.error(`[EMAIL CONFIG ERROR] SMTP verification failed (${process.env.SMTP_HOST}):`, err.message);
+  });
+}
+
+/**
+ * Log mock/fallback emails to a local file for dev verification
+ */
+function logEmailToFile(to, subject, content) {
+  const logPath = path.join(__dirname, '..', 'sent_emails_log.txt');
+  const logEntry = `
+========================================
+TIMESTAMP: ${new Date().toISOString()}
+TO: ${to}
+SUBJECT: ${subject}
+CONTENT:
+${content}
+========================================
+\n`;
+
+  try {
+    fs.appendFileSync(logPath, logEntry, 'utf8');
+    console.log(`[MOCK EMAIL] Saved email notification log to: sent_emails_log.txt (Recipient: ${to})`);
+  } catch (err) {
+    console.error('[EMAIL ERROR] Failed to write mock email log:', err.message);
+  }
+}
+
+/**
+ * Deliver an email via configured SMTP transporter or fall back to local log file.
+ * Returns structured delivery status so callers know if real SMTP delivery failed.
+ */
+async function deliverEmail({ to, subject, text, html, label = 'email' }) {
+  if (!transporter) {
+    logEmailToFile(to, subject, text);
+    return { delivered: true, mode: 'mock', error: null };
+  }
+
+  try {
+    await transporter.sendMail({
+      from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'no-reply@hireview.com'}>`,
+      to,
+      subject,
+      text,
+      ...(html ? { html } : {}),
+    });
+    console.log(`[EMAIL SUCCESS] Sent ${label} to ${to}`);
+    return { delivered: true, mode: 'smtp', error: null };
+  } catch (err) {
+    console.error(`[EMAIL ERROR] Failed to send ${label} to ${to}:`, err.message);
+    logEmailToFile(to, subject, text);
+    return {
+      delivered: false,
+      mode: 'fallback',
+      error: err.message,
+      code: err.code || null,
+    };
+  }
 }
 
 /**
@@ -76,25 +140,13 @@ const sendInterviewReminder = async (toEmail, username, technology, difficulty, 
     </div>
   `;
 
-  if (transporter) {
-    try {
-      await transporter.sendMail({
-        from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || 'no-reply@hireview.com'}>`,
-        to: toEmail,
-        subject: subject,
-        text: textContent,
-        html: htmlContent,
-      });
-      console.log(`[EMAIL SUCCESS] Sent SMTP reminder to ${toEmail}`);
-    } catch (err) {
-      console.error(`[EMAIL ERROR] Failed to send SMTP email to ${toEmail}:`, err.message);
-      // Fallback to file logging if SMTP fails
-      logEmailToFile(toEmail, subject, textContent);
-    }
-  } else {
-    // Development/mock mode: write to workspace file
-    logEmailToFile(toEmail, subject, textContent);
-  }
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    label: 'SMTP reminder',
+  });
 };
 
 /**
@@ -155,47 +207,14 @@ const sendInterviewConfirmation = async (toEmail, username, technology, difficul
     </div>
   `;
 
-  if (transporter) {
-    try {
-      await transporter.sendMail({
-        from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || 'no-reply@hireview.com'}>`,
-        to: toEmail,
-        subject: subject,
-        text: textContent,
-        html: htmlContent,
-      });
-      console.log(`[EMAIL SUCCESS] Sent SMTP confirmation to ${toEmail}`);
-    } catch (err) {
-      console.error(`[EMAIL ERROR] Failed to send SMTP confirmation email to ${toEmail}:`, err.message);
-      logEmailToFile(toEmail, subject, textContent);
-    }
-  } else {
-    logEmailToFile(toEmail, subject, textContent);
-  }
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    label: 'SMTP confirmation',
+  });
 };
-
-/**
- * Log mock emails to a local file for dev verification
- */
-function logEmailToFile(to, subject, content) {
-  const logPath = path.join(__dirname, '..', 'sent_emails_log.txt');
-  const logEntry = `
-========================================
-TIMESTAMP: ${new Date().toISOString()}
-TO: ${to}
-SUBJECT: ${subject}
-CONTENT:
-${content}
-========================================
-\n`;
-
-  try {
-    fs.appendFileSync(logPath, logEntry, 'utf8');
-    console.log(`[MOCK EMAIL] Saved email notification log to: sent_emails_log.txt (Recipient: ${to})`);
-  } catch (err) {
-    console.error('[EMAIL ERROR] Failed to write mock email log:', err.message);
-  }
-}
 
 /**
  * Send interview cancellation email
@@ -203,7 +222,12 @@ ${content}
 const sendInterviewCancellation = async (toEmail, interview) => {
   const subject = `Interview Cancelled: ${interview.technology} (${interview.difficulty})`;
   const textContent = `Hi ${interview.username || ''},\n\nYour scheduled interview on ${new Date(interview.scheduledAt).toLocaleString()} has been cancelled.\n\nIf you wish to reschedule, please use the HireView platform.\n\nBest regards,\nHireView Team`;
-  await sendGenericEmail(toEmail, subject, textContent);
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    label: 'cancellation email',
+  });
 };
 
 /**
@@ -223,7 +247,12 @@ const sendInterviewReschedule = async (toEmail, interview) => {
     day: 'numeric',
   });
   const textContent = `Hi ${interview.username || ''},\n\nYour interview has been rescheduled to ${formattedDate} at ${formattedTime}.\n\nWe look forward to seeing you then.\n\nBest regards,\nHireView Team`;
-  await sendGenericEmail(toEmail, subject, textContent);
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    label: 'reschedule email',
+  });
 };
 
 /**
@@ -244,35 +273,25 @@ const sendVerificationEmail = async (toEmail, username, otp) => {
       </div>
       <h3 style="color: #1e293b; font-size: 18px; margin-bottom: 12px;">Verify Your Email Address</h3>
       <p style="font-size: 15px; color: #334155; line-height: 1.6;">Hi <strong>${username || 'Candidate'}</strong>,</p>
-      <p style="font-size: 15px; color: #334155; line-height: 1.6;">Thank you for signing up for HireView. Use the following 6-digit verification code to complete your registration:</p>
+      <p style="font-size: 15px; color: #334155; line-height: 1.6;">Thank you for using HireView. Use the following 6-digit verification code to verify your email address:</p>
       
       <div style="background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%); padding: 20px; margin: 24px 0; border-radius: 12px; text-align: center;">
         <span style="font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #ffffff; font-family: monospace;">${otp}</span>
       </div>
 
-      <p style="font-size: 13px; color: #64748b; line-height: 1.5;">This verification code is valid for <strong>10 minutes</strong>. If you did not create a HireView account, please ignore this email.</p>
+      <p style="font-size: 13px; color: #64748b; line-height: 1.5;">This verification code is valid for <strong>10 minutes</strong>. If you did not request this code, please ignore this email.</p>
       <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
       <p style="font-size: 12px; color: #94a3b8; text-align: center; margin: 0;">&copy; ${new Date().getFullYear()} HireView AI. All rights reserved.</p>
     </div>
   `;
 
-  if (transporter) {
-    try {
-      await transporter.sendMail({
-        from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || 'no-reply@hireview.com'}>`,
-        to: toEmail,
-        subject,
-        text: textContent,
-        html: htmlContent,
-      });
-      console.log(`[EMAIL SUCCESS] Sent verification OTP to ${toEmail}`);
-    } catch (err) {
-      console.error(`[EMAIL ERROR] Failed to send verification OTP to ${toEmail}:`, err.message);
-      logEmailToFile(toEmail, subject, textContent);
-    }
-  } else {
-    logEmailToFile(toEmail, subject, textContent);
-  }
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    label: 'verification OTP',
+  });
 };
 
 /**
@@ -305,45 +324,13 @@ const sendPasswordResetOtpEmail = async (toEmail, username, otp) => {
     </div>
   `;
 
-  if (transporter) {
-    try {
-      await transporter.sendMail({
-        from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || 'no-reply@hireview.com'}>`,
-        to: toEmail,
-        subject,
-        text: textContent,
-        html: htmlContent,
-      });
-      console.log(`[EMAIL SUCCESS] Sent password reset OTP to ${toEmail}`);
-    } catch (err) {
-      console.error(`[EMAIL ERROR] Failed to send password reset OTP to ${toEmail}:`, err.message);
-      logEmailToFile(toEmail, subject, textContent);
-    }
-  } else {
-    logEmailToFile(toEmail, subject, textContent);
-  }
-};
-
-/**
- * Helper to send generic email using existing transporter or fallback
- */
-const sendGenericEmail = async (toEmail, subject, textContent) => {
-  if (transporter) {
-    try {
-      await transporter.sendMail({
-        from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || 'no-reply@hireview.com'}>`,
-        to: toEmail,
-        subject,
-        text: textContent,
-      });
-      console.log(`[EMAIL SUCCESS] Sent ${subject} to ${toEmail}`);
-    } catch (err) {
-      console.error(`[EMAIL ERROR] Failed to send ${subject} to ${toEmail}:`, err.message);
-      logEmailToFile(toEmail, subject, textContent);
-    }
-  } else {
-    logEmailToFile(toEmail, subject, textContent);
-  }
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    label: 'password reset OTP',
+  });
 };
 
 module.exports = {
@@ -354,4 +341,3 @@ module.exports = {
   sendVerificationEmail,
   sendPasswordResetOtpEmail,
 };
-

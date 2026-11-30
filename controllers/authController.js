@@ -21,6 +21,41 @@ const generateToken = (id) => {
   });
 };
 
+// Generate OTP, persist hashed OTP state on user, and send email
+const OTP_COOLDOWN_MS = 60 * 1000;
+const OTP_TTL_MS = 10 * 60 * 1000;
+
+const getOtpCooldownRemaining = (user, purpose) => {
+  if (!user.otpLastSentAt) return 0;
+  if (purpose && user.otpPurpose && user.otpPurpose !== purpose) return 0;
+  const elapsedMs = Date.now() - user.otpLastSentAt.getTime();
+  if (elapsedMs >= OTP_COOLDOWN_MS) return 0;
+  return Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000);
+};
+
+const issueAndSendOtp = async (user, purpose) => {
+  const otp = generateOTP();
+  user.otpHash = hashSecret(otp);
+  user.otpPurpose = purpose;
+  user.otpExpiresAt = new Date(Date.now() + OTP_TTL_MS);
+  user.otpAttempts = 0;
+  user.otpLastSentAt = new Date();
+  await user.save();
+
+  const emailResult =
+    purpose === 'FORGOT_PASSWORD'
+      ? await emailService.sendPasswordResetOtpEmail(user.email, user.username, otp)
+      : await emailService.sendVerificationEmail(user.email, user.username, otp);
+
+  // Do not lock the user in a 60s cooldown if SMTP delivery failed
+  if (emailResult && !emailResult.delivered) {
+    user.otpLastSentAt = undefined;
+    await user.save();
+  }
+
+  return emailResult || { delivered: true };
+};
+
 // @desc    Register a user (creates unverified user and sends OTP)
 // @route   POST /api/auth/signup
 // @access  Public
@@ -39,10 +74,6 @@ exports.signup = async (req, res, next) => {
       $or: [{ email: normalizedEmail }, { username: username.trim() }],
     });
 
-    const otp = generateOTP();
-    const otpHash = hashSecret(otp);
-    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
     if (user) {
       // If user exists and is already verified
       if (user.emailVerified || user.status === 'ACTIVE') {
@@ -55,14 +86,18 @@ exports.signup = async (req, res, next) => {
       // If user exists but is unverified, update credentials and send a fresh OTP
       user.username = username.trim();
       user.password = password; // pre-save will bcrypt hash
-      user.otpHash = otpHash;
-      user.otpPurpose = 'EMAIL_VERIFICATION';
-      user.otpExpiresAt = otpExpiresAt;
-      user.otpAttempts = 0;
-      user.otpLastSentAt = new Date();
-      await user.save();
+      const emailResult = await issueAndSendOtp(user, 'EMAIL_VERIFICATION');
+      console.log({ emailResult })
+      console.log(!emailResult.delivered)
 
-      await emailService.sendVerificationEmail(user.email, user.username, otp);
+      if (!emailResult.delivered) {
+        return res.status(502).json({
+          success: false,
+          code: 'EMAIL_SEND_FAILED',
+          email: user.email,
+          message: 'Could not send verification email. Please check the server SMTP configuration or try again.',
+        });
+      }
 
       return res.status(200).json({
         success: true,
@@ -79,16 +114,18 @@ exports.signup = async (req, res, next) => {
       password,
       emailVerified: false,
       status: 'PENDING_VERIFICATION',
-      otpHash,
-      otpPurpose: 'EMAIL_VERIFICATION',
-      otpExpiresAt,
-      otpAttempts: 0,
-      otpLastSentAt: new Date(),
     });
 
-    await user.save();
+    const emailResult = await issueAndSendOtp(user, 'EMAIL_VERIFICATION');
 
-    await emailService.sendVerificationEmail(user.email, user.username, otp);
+    if (!emailResult.delivered) {
+      return res.status(502).json({
+        success: false,
+        code: 'EMAIL_SEND_FAILED',
+        email: user.email,
+        message: 'Account created, but we could not send the verification email. Please check the server SMTP configuration or try again.',
+      });
+    }
 
     res.status(201).json({
       success: true,
@@ -217,30 +254,23 @@ exports.resendOtp = async (req, res, next) => {
     }
 
     // 60-Second Cooldown Enforcement
-    if (user.otpLastSentAt) {
-      const elapsedMs = Date.now() - user.otpLastSentAt.getTime();
-      if (elapsedMs < 60000) {
-        const remainingSeconds = Math.ceil((60000 - elapsedMs) / 1000);
-        return res.status(429).json({
-          success: false,
-          message: `Please wait ${remainingSeconds} second(s) before requesting another code.`,
-          retryAfter: remainingSeconds,
-        });
-      }
+    const remainingSeconds = getOtpCooldownRemaining(user, null);
+    if (remainingSeconds > 0) {
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${remainingSeconds} second(s) before requesting another code.`,
+        retryAfter: remainingSeconds,
+      });
     }
 
-    const otp = generateOTP();
-    user.otpHash = hashSecret(otp);
-    user.otpPurpose = purpose;
-    user.otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
-    user.otpAttempts = 0;
-    user.otpLastSentAt = new Date();
-    await user.save();
+    const emailResult = await issueAndSendOtp(user, purpose);
 
-    if (purpose === 'FORGOT_PASSWORD') {
-      await emailService.sendPasswordResetOtpEmail(user.email, user.username, otp);
-    } else {
-      await emailService.sendVerificationEmail(user.email, user.username, otp);
+    if (!emailResult.delivered) {
+      return res.status(502).json({
+        success: false,
+        code: 'EMAIL_SEND_FAILED',
+        message: 'Failed to send verification email. Please check the server SMTP configuration or try again.',
+      });
     }
 
     res.status(200).json({
@@ -288,12 +318,40 @@ exports.login = async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 
-    // Protect Login: Block unverified users
+    // Protect Login: Block unverified users and send a fresh verification OTP (respecting cooldown)
     if (!user.emailVerified || user.status === 'PENDING_VERIFICATION') {
+      const remainingSeconds = getOtpCooldownRemaining(user, 'EMAIL_VERIFICATION');
+
+      if (remainingSeconds > 0) {
+        return res.status(403).json({
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          otpSent: false,
+          retryAfter: remainingSeconds,
+          message: 'Your email address has not been verified yet. Please enter the verification code sent to your email or wait before requesting a new one.',
+          email: user.email,
+        });
+      }
+
+      const emailResult = await issueAndSendOtp(user, 'EMAIL_VERIFICATION');
+
+      if (!emailResult.delivered) {
+        return res.status(403).json({
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          otpSent: false,
+          emailDeliveryFailed: true,
+          message: 'Your email address has not been verified yet, and we could not send the verification code right now. Please check the server SMTP configuration or try again.',
+          email: user.email,
+        });
+      }
+
       return res.status(403).json({
         success: false,
         code: 'EMAIL_NOT_VERIFIED',
-        message: 'Your email address has not been verified yet. Please verify your email before signing in.',
+        otpSent: true,
+        retryAfter: 60,
+        message: 'Your email address has not been verified yet. A new 6-digit verification code has been sent to your email.',
         email: user.email,
       });
     }
@@ -342,27 +400,24 @@ exports.forgotPassword = async (req, res, next) => {
     }
 
     // Cooldown check for forgot password requests
-    if (user.otpLastSentAt && user.otpPurpose === 'FORGOT_PASSWORD') {
-      const elapsedMs = Date.now() - user.otpLastSentAt.getTime();
-      if (elapsedMs < 60000) {
-        const remainingSeconds = Math.ceil((60000 - elapsedMs) / 1000);
-        return res.status(429).json({
-          success: false,
-          message: `Please wait ${remainingSeconds} second(s) before requesting another reset code.`,
-          retryAfter: remainingSeconds,
-        });
-      }
+    const remainingSeconds = getOtpCooldownRemaining(user, 'FORGOT_PASSWORD');
+    if (remainingSeconds > 0) {
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${remainingSeconds} second(s) before requesting another reset code.`,
+        retryAfter: remainingSeconds,
+      });
     }
 
-    const otp = generateOTP();
-    user.otpHash = hashSecret(otp);
-    user.otpPurpose = 'FORGOT_PASSWORD';
-    user.otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
-    user.otpAttempts = 0;
-    user.otpLastSentAt = new Date();
-    await user.save();
+    const emailResult = await issueAndSendOtp(user, 'FORGOT_PASSWORD');
 
-    await emailService.sendPasswordResetOtpEmail(user.email, user.username, otp);
+    if (!emailResult.delivered) {
+      return res.status(502).json({
+        success: false,
+        code: 'EMAIL_SEND_FAILED',
+        message: 'Failed to send password reset email. Please check the server SMTP configuration or try again.',
+      });
+    }
 
     res.status(200).json({
       success: true,
