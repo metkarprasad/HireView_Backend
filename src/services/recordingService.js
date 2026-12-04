@@ -4,15 +4,15 @@
  */
 
 const mongoose = require('mongoose');
-const InterviewRecording = require('../models/InterviewRecording');
-const InterviewAttempt = require('../models/InterviewAttempt');
-const Interview = require('../models/Interview');
+const InterviewRecording = require('../src/models/InterviewRecording');
+const InterviewAttempt = require('../src/models/InterviewAttempt');
+const Interview = require('../src/models/Interview');
 const {
   RECORDING_STATUS,
   ACTIVE_RECORDING_STATUSES,
   STORAGE_CONFIG,
   isValidStatusTransition,
-} = require('../constants/recordingConstants');
+} = require('../src/constants/recordingConstants');
 
 /**
  * Deterministic storage path generator for recordings.
@@ -297,7 +297,7 @@ async function updateRecordingStatus({
   return { recording };
 }
 
-const InterviewRecordingChunk = require('../models/InterviewRecordingChunk');
+const InterviewRecordingChunk = require('../src/models/InterviewRecordingChunk');
 const {
   createSignedChunkUploadUrl,
   verifyStorageObjectExists,

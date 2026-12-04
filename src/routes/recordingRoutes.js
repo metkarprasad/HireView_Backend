@@ -11,8 +11,8 @@ const {
   updateRecordingStatus,
   authorizeChunkUpload,
   completeChunkUpload,
-} = require('../controllers/recordingController');
-const { protect } = require('../middleware/auth');
+} = require('../src/controllers/recordingController');
+const { protect } = require('../src/middleware/auth');
 
 const router = express.Router();
 

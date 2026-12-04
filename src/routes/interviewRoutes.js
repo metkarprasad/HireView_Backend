@@ -5,7 +5,7 @@ const {
   getHistory,
   getInterviewDetails,
   getAnalytics,
-} = require('../controllers/interviewController');
+} = require('../src/controllers/interviewController');
 const express = require("express")
 const {
   cancelInterview,
@@ -18,13 +18,13 @@ const {
   getCodeSubmissions,
   getEvents,
   getTranscript,
-} = require('../controllers/interviewManagementController');
+} = require('../src/controllers/interviewManagementController');
 const {
   startRecording,
   getRecordingByAttempt,
-} = require('../controllers/recordingController');
+} = require('../src/controllers/recordingController');
 
-const { protect } = require('../middleware/auth');
+const { protect } = require('../src/middleware/auth');
 
 const router = express.Router();
 router.use(protect);
