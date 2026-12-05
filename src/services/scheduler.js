@@ -1,4 +1,4 @@
-const Interview = require('../src/models/Interview');
+const Interview = require('../models/Interview');
 const emailService = require('./emailService');
 
 let intervalId = null;

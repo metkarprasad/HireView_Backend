@@ -5,7 +5,7 @@
  */
 
 const { createClient } = require('@supabase/supabase-js');
-const { STORAGE_CONFIG } = require('../src/constants/recordingConstants');
+const { STORAGE_CONFIG } = require('../constants/recordingConstants');
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
 const supabaseServiceKey =

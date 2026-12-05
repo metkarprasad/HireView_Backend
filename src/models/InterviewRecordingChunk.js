@@ -5,7 +5,7 @@
  */
 
 const mongoose = require('mongoose');
-const { STORAGE_CONFIG } = require('../src/constants/recordingConstants');
+const { STORAGE_CONFIG } = require('../constants/recordingConstants');
 
 const CHUNK_STATUS_ENUM = ['PENDING', 'UPLOADING', 'UPLOADED', 'FAILED', 'RETRYING'];
 

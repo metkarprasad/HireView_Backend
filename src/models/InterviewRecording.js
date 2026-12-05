@@ -5,7 +5,7 @@
  */
 
 const mongoose = require('mongoose');
-const { RECORDING_STATUS, STORAGE_CONFIG } = require('../src/constants/recordingConstants');
+const { RECORDING_STATUS, STORAGE_CONFIG } = require('../constants/recordingConstants');
 
 const InterviewRecordingSchema = new mongoose.Schema(
   {

@@ -3,7 +3,7 @@
  * REST Controller for Interview Recording Lifecycle & Metadata Endpoints.
  */
 
-const recordingService = require('../../services/recordingService');
+const recordingService = require('../services/recordingService');
 
 /**
  * Format recording document to safe client-facing metadata.
