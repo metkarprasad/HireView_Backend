@@ -5,8 +5,15 @@
 
 const mongoose = require('mongoose');
 const InterviewRecording = require('../models/InterviewRecording');
+const InterviewRecordingChunk = require('../models/InterviewRecordingChunk');
 const InterviewAttempt = require('../models/InterviewAttempt');
 const Interview = require('../models/Interview');
+const {
+  createSignedChunkUploadUrl,
+  verifyStorageObjectExists,
+  createSignedPlaybackUrl,
+  isSupabaseConfigured,
+} = require('./supabaseStorageService');
 const {
   RECORDING_STATUS,
   ACTIVE_RECORDING_STATUSES,
@@ -297,12 +304,6 @@ async function updateRecordingStatus({
   return { recording };
 }
 
-const InterviewRecordingChunk = require('../models/InterviewRecordingChunk');
-const {
-  createSignedChunkUploadUrl,
-  verifyStorageObjectExists,
-} = require('./supabaseStorageService');
-
 /**
  * Map MIME type string to standard file extension.
  * @param {string} mimeType
@@ -576,6 +577,77 @@ async function completeChunkUpload({ recordingId, chunkIndex, userId, sizeBytes 
   };
 }
 
+/**
+ * Resolve the latest accessible recording for a user and generate signed URLs if configured.
+ */
+async function getEnrichedRecordingForUser({ userId, interviewId, attemptId, meetingId }) {
+  const orConditions = [];
+  if (attemptId) orConditions.push({ attemptId });
+  if (interviewId) {
+    orConditions.push({ interviewId });
+    orConditions.push({ attemptId: interviewId });
+  }
+  if (meetingId) {
+    orConditions.push({ 'metadata.meetingId': meetingId });
+  }
+
+  if (orConditions.length === 0) return { recording: null, storageConfigured: isSupabaseConfigured() };
+
+  const rec = await InterviewRecording.findOne({
+    userId,
+    $or: orConditions,
+  })
+    .sort({ startedAt: -1, createdAt: -1 })
+    .lean();
+
+  const storageConfigured = isSupabaseConfigured();
+  if (!rec) return { recording: null, storageConfigured };
+
+  const firstChunk = await InterviewRecordingChunk.findOne({
+    recordingId: rec._id,
+    status: 'UPLOADED',
+  })
+    .sort({ chunkIndex: 1 })
+    .lean();
+
+  let playbackUrl = null;
+  let downloadUrl = null;
+  if (storageConfigured && firstChunk) {
+    playbackUrl = await createSignedPlaybackUrl({
+      bucketName: firstChunk.bucketName || rec.bucketName,
+      storagePath: firstChunk.storagePath,
+    });
+    if (playbackUrl) {
+      downloadUrl = await createSignedPlaybackUrl({
+        bucketName: firstChunk.bucketName || rec.bucketName,
+        storagePath: firstChunk.storagePath,
+        downloadFileName: `hireview-recording-${rec._id}.webm`,
+      });
+    }
+  }
+
+  return {
+    storageConfigured,
+    recording: {
+      id: rec._id,
+      attemptId: rec.attemptId,
+      interviewId: rec.interviewId,
+      status: rec.status,
+      mimeType: rec.mimeType,
+      totalChunks: rec.totalChunks || 0,
+      uploadedChunks: rec.uploadedChunks || 0,
+      durationSeconds: rec.durationSeconds,
+      totalSizeBytes: rec.totalSizeBytes || 0,
+      startedAt: rec.startedAt,
+      completedAt: rec.completedAt,
+      playable: Boolean(playbackUrl),
+      downloadable: Boolean(downloadUrl),
+      playbackUrl,
+      downloadUrl,
+    },
+  };
+}
+
 module.exports = {
   buildRecordingStoragePathPrefix,
   buildChunkStoragePath,
@@ -587,5 +659,6 @@ module.exports = {
   updateRecordingStatus,
   authorizeChunkUpload,
   completeChunkUpload,
+  getEnrichedRecordingForUser,
 };
 

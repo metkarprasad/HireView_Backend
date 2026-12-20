@@ -3,7 +3,16 @@
  * REST Controller for Interview Recording Lifecycle & Metadata Endpoints.
  */
 
+const mongoose = require('mongoose');
 const recordingService = require('../services/recordingService');
+const InterviewRecording = require('../models/InterviewRecording');
+const InterviewRecordingChunk = require('../models/InterviewRecordingChunk');
+const LiveInterview = require('../models/LiveInterview');
+const Interview = require('../models/Interview');
+const {
+  createSignedPlaybackUrl,
+  isSupabaseConfigured,
+} = require('../services/supabaseStorageService');
 
 /**
  * Format recording document to safe client-facing metadata.
@@ -228,6 +237,142 @@ exports.authorizeChunkUpload = async (req, res, next) => {
   }
 };
 
+// @desc    List all accessible interview recordings for the authenticated user
+// @route   GET /api/recordings
+// @access  Private
+exports.listUserRecordings = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const userEmail = String(req.user.email || '').toLowerCase();
+
+    // Find recordings owned by this user
+    const recordings = await InterviewRecording.find({ userId })
+      .sort({ startedAt: -1, createdAt: -1 })
+      .lean();
+
+    if (recordings.length === 0) {
+      return res.status(200).json({
+        success: true,
+        storageConfigured: isSupabaseConfigured(),
+        count: 0,
+        recordings: [],
+      });
+    }
+
+    const interviewIds = recordings.map((r) => r.interviewId).filter(Boolean);
+    const [aiInterviews, liveInterviews, chunks] = await Promise.all([
+      Interview.find({ _id: { $in: interviewIds }, userId })
+        .select('interviewType technology difficulty scheduledAt startedAt duration status resumeData.fileName')
+        .lean(),
+      LiveInterview.find({
+        $or: [
+          { _id: { $in: interviewIds } },
+          { createdBy: userId },
+          { 'host.userId': userId },
+          ...(userEmail ? [{ 'host.email': userEmail }] : []),
+        ],
+      })
+        .select('title meetingId interviewType candidate host scheduledAt duration status')
+        .lean(),
+      InterviewRecordingChunk.find({
+        recordingId: { $in: recordings.map((r) => r._id) },
+        status: 'UPLOADED',
+      })
+        .sort({ chunkIndex: 1 })
+        .lean(),
+    ]);
+
+    const aiMap = new Map(aiInterviews.map((i) => [String(i._id), i]));
+    const liveMapById = new Map(liveInterviews.map((i) => [String(i._id), i]));
+    const liveMapByMeeting = new Map(liveInterviews.map((i) => [String(i.meetingId), i]));
+
+    const firstChunkByRecording = new Map();
+    for (const chunk of chunks) {
+      const key = String(chunk.recordingId);
+      if (!firstChunkByRecording.has(key)) {
+        firstChunkByRecording.set(key, chunk);
+      }
+    }
+
+    const storageReady = isSupabaseConfigured();
+
+    const formatted = await Promise.all(
+      recordings.map(async (rec) => {
+        const live =
+          liveMapById.get(String(rec.interviewId)) ||
+          (rec.metadata?.meetingId ? liveMapByMeeting.get(String(rec.metadata.meetingId)) : null);
+        const ai = aiMap.get(String(rec.interviewId));
+        const firstChunk = firstChunkByRecording.get(String(rec._id));
+
+        let playbackUrl = null;
+        let downloadUrl = null;
+        const canDownload = Boolean(storageReady && firstChunk && rec.userId.toString() === userId.toString());
+
+        if (storageReady && firstChunk) {
+          playbackUrl = await createSignedPlaybackUrl({
+            bucketName: firstChunk.bucketName || rec.bucketName,
+            storagePath: firstChunk.storagePath,
+          });
+          if (canDownload) {
+            downloadUrl = await createSignedPlaybackUrl({
+              bucketName: firstChunk.bucketName || rec.bucketName,
+              storagePath: firstChunk.storagePath,
+              downloadFileName: `hireview-recording-${rec._id}.webm`,
+            });
+          }
+        }
+
+        const rawAiType = ai?.interviewType || rec.metadata?.interviewType || null;
+        const interviewCategory = live
+          ? 'live'
+          : rawAiType === 'Resume'
+          ? 'resume'
+          : 'ai';
+
+        const title =
+          live?.title ||
+          rec.metadata?.title ||
+          (interviewCategory === 'resume'
+            ? ai?.resumeData?.fileName
+              ? `Resume Interview (${ai.resumeData.fileName})`
+              : 'Resume-Based AI Interview'
+            : ai
+            ? `${ai.technology || ai.interviewType} AI Interview`
+            : 'Interview Recording');
+
+        return {
+          ...formatRecordingResponse(rec),
+          title,
+          interviewKind: live ? 'one-on-one' : 'ai',
+          interviewCategory,
+          aiInterviewType: rawAiType,
+          technology: ai?.technology || null,
+          difficulty: ai?.difficulty || null,
+          resumeFileName: ai?.resumeData?.fileName || null,
+          meetingId: live?.meetingId || rec.metadata?.meetingId || null,
+          candidateName: live?.candidate?.name || req.user.username,
+          candidateEmail: live?.candidate?.email || req.user.email,
+          interviewerName: live?.host?.name || (ai ? 'AI Interviewer' : req.user.username),
+          scheduledAt: live?.scheduledAt || ai?.scheduledAt || rec.startedAt,
+          playable: Boolean(playbackUrl),
+          downloadable: Boolean(downloadUrl),
+          playbackUrl,
+          downloadUrl,
+        };
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      storageConfigured: storageReady,
+      count: formatted.length,
+      recordings: formatted,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // @desc    Confirm successful direct upload of a chunk and update recording counters
 // @route   POST /api/recordings/:recordingId/chunks/:chunkIndex/complete
 // @access  Private
@@ -253,6 +398,142 @@ exports.completeChunkUpload = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       ...result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    List all accessible interview recordings for the authenticated user
+// @route   GET /api/recordings
+// @access  Private
+exports.listUserRecordings = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const userEmail = String(req.user.email || '').toLowerCase();
+
+    // Find recordings owned by this user
+    const recordings = await InterviewRecording.find({ userId })
+      .sort({ startedAt: -1, createdAt: -1 })
+      .lean();
+
+    if (recordings.length === 0) {
+      return res.status(200).json({
+        success: true,
+        storageConfigured: isSupabaseConfigured(),
+        count: 0,
+        recordings: [],
+      });
+    }
+
+    const interviewIds = recordings.map((r) => r.interviewId).filter(Boolean);
+    const [aiInterviews, liveInterviews, chunks] = await Promise.all([
+      Interview.find({ _id: { $in: interviewIds }, userId })
+        .select('interviewType technology difficulty scheduledAt startedAt duration status resumeData.fileName')
+        .lean(),
+      LiveInterview.find({
+        $or: [
+          { _id: { $in: interviewIds } },
+          { createdBy: userId },
+          { 'host.userId': userId },
+          ...(userEmail ? [{ 'host.email': userEmail }] : []),
+        ],
+      })
+        .select('title meetingId interviewType candidate host scheduledAt duration status')
+        .lean(),
+      InterviewRecordingChunk.find({
+        recordingId: { $in: recordings.map((r) => r._id) },
+        status: 'UPLOADED',
+      })
+        .sort({ chunkIndex: 1 })
+        .lean(),
+    ]);
+
+    const aiMap = new Map(aiInterviews.map((i) => [String(i._id), i]));
+    const liveMapById = new Map(liveInterviews.map((i) => [String(i._id), i]));
+    const liveMapByMeeting = new Map(liveInterviews.map((i) => [String(i.meetingId), i]));
+
+    const firstChunkByRecording = new Map();
+    for (const chunk of chunks) {
+      const key = String(chunk.recordingId);
+      if (!firstChunkByRecording.has(key)) {
+        firstChunkByRecording.set(key, chunk);
+      }
+    }
+
+    const storageReady = isSupabaseConfigured();
+
+    const formatted = await Promise.all(
+      recordings.map(async (rec) => {
+        const live =
+          liveMapById.get(String(rec.interviewId)) ||
+          (rec.metadata?.meetingId ? liveMapByMeeting.get(String(rec.metadata.meetingId)) : null);
+        const ai = aiMap.get(String(rec.interviewId));
+        const firstChunk = firstChunkByRecording.get(String(rec._id));
+
+        let playbackUrl = null;
+        let downloadUrl = null;
+        const canDownload = Boolean(storageReady && firstChunk && rec.userId.toString() === userId.toString());
+
+        if (storageReady && firstChunk) {
+          playbackUrl = await createSignedPlaybackUrl({
+            bucketName: firstChunk.bucketName || rec.bucketName,
+            storagePath: firstChunk.storagePath,
+          });
+          if (canDownload) {
+            downloadUrl = await createSignedPlaybackUrl({
+              bucketName: firstChunk.bucketName || rec.bucketName,
+              storagePath: firstChunk.storagePath,
+              downloadFileName: `hireview-recording-${rec._id}.webm`,
+            });
+          }
+        }
+
+        const rawAiType = ai?.interviewType || rec.metadata?.interviewType || null;
+        const interviewCategory = live
+          ? 'live'
+          : rawAiType === 'Resume'
+          ? 'resume'
+          : 'ai';
+
+        const title =
+          live?.title ||
+          rec.metadata?.title ||
+          (interviewCategory === 'resume'
+            ? ai?.resumeData?.fileName
+              ? `Resume Interview (${ai.resumeData.fileName})`
+              : 'Resume-Based AI Interview'
+            : ai
+            ? `${ai.technology || ai.interviewType} AI Interview`
+            : 'Interview Recording');
+
+        return {
+          ...formatRecordingResponse(rec),
+          title,
+          interviewKind: live ? 'one-on-one' : 'ai',
+          interviewCategory,
+          aiInterviewType: rawAiType,
+          technology: ai?.technology || null,
+          difficulty: ai?.difficulty || null,
+          resumeFileName: ai?.resumeData?.fileName || null,
+          meetingId: live?.meetingId || rec.metadata?.meetingId || null,
+          candidateName: live?.candidate?.name || req.user.username,
+          candidateEmail: live?.candidate?.email || req.user.email,
+          interviewerName: live?.host?.name || (ai ? 'AI Interviewer' : req.user.username),
+          scheduledAt: live?.scheduledAt || ai?.scheduledAt || rec.startedAt,
+          playable: Boolean(playbackUrl),
+          downloadable: Boolean(downloadUrl),
+          playbackUrl,
+          downloadUrl,
+        };
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      storageConfigured: storageReady,
+      count: formatted.length,
+      recordings: formatted,
     });
   } catch (err) {
     next(err);

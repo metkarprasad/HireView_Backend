@@ -1,5 +1,6 @@
 // server.js - Updated with Socket.io integration
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
@@ -10,11 +11,9 @@ const { parseCorsOrigins } = require('./src/helpers/security');
 const { startReminderScheduler } = require('./src/services/scheduler');
 
 // Connect to Database
-
+connectDB()
 
 const app = express();
-
-// Body Parser
 app.use(express.json());
 
 const normalizeOrigin = (value) => {
@@ -69,6 +68,7 @@ app.use(cors({
 app.use('/api/auth', require('./src/routes/authRoutes'));
 app.use('/api/interviews', require('./src/routes/interviewRoutes'));
 app.use('/api/recordings', require('./src/routes/recordingRoutes'));
+app.use('/api/v1/live-interview', require('./src/routes/liveInterviewRoutes'));
 
 // Root path handler
 app.get('/', (req, res) => {
@@ -94,7 +94,11 @@ const io = new SocketIOServer(httpServer, {
 });
 
 // Load socket handlers (will register events)
+const { setIo } = require('./src/services/socketService');
+app.set('io', io);
+setIo(io);
 require('./src/socket/socketHandler')(io);
+require('./src/socket/liveMeetingSocket')(io);
 
 // Start background reminder scheduler
 

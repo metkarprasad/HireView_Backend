@@ -5,6 +5,7 @@
 
 const express = require('express');
 const {
+  listUserRecordings,
   startRecording,
   getRecordingById,
   getRecordingByAttempt,
@@ -18,6 +19,9 @@ const router = express.Router();
 
 // Apply authentication middleware to all recording routes
 router.use(protect);
+
+// List recordings accessible to authenticated user
+router.get('/', listUserRecordings);
 
 // Recording lifecycle & attempt routes
 router.post('/attempts/:attemptId/start', startRecording);

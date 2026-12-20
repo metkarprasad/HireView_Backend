@@ -1,6 +1,16 @@
 // services/socketService.js
 // Helper utilities for emitting events to Socket.io rooms
 
+let ioInstance = null;
+
+function setIo(io) {
+  ioInstance = io;
+}
+
+function getIo() {
+  return ioInstance;
+}
+
 /**
  * Emit an event with payload to a specific interview room.
  * @param {import('socket.io').Server} io - The Socket.io server instance.
@@ -17,5 +27,7 @@ function emitToRoom(io, roomId, event, payload) {
 }
 
 module.exports = {
+  setIo,
+  getIo,
   emitToRoom,
 };

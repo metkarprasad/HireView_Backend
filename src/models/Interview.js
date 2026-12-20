@@ -85,7 +85,7 @@ const InterviewSchema = new mongoose.Schema(
     },
     interviewType: {
       type: String,
-      enum: ['Technical', 'HR'],
+      enum: ['Technical', 'HR', 'Resume'],
       default: 'Technical',
     },
     technology: {
@@ -117,6 +117,26 @@ const InterviewSchema = new mongoose.Schema(
       default: 1.0,
       min: 0.5,
       max: 4.0,
+    },
+    questionLimit: {
+      type: Number,
+      default: 5,
+      min: 3,
+      max: 30,
+    },
+    resumeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ResumeUpload',
+      default: null,
+    },
+    resumeData: {
+      fileName: { type: String, default: '' },
+      fileSize: { type: Number, default: 0 },
+      mimeType: { type: String, default: '' },
+      storagePath: { type: String, default: '' },
+      extractedText: { type: String, default: '', select: false },
+      parsedProfile: { type: mongoose.Schema.Types.Mixed, default: null },
+      focusAreas: { type: [String], default: [] },
     },
     isScheduled: {
       type: Boolean,
@@ -167,6 +187,10 @@ const InterviewSchema = new mongoose.Schema(
           description: String,
         },
       ],
+      resumeEvaluation: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null,
+      },
     },
   },
   {

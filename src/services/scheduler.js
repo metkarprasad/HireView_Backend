@@ -1,5 +1,7 @@
 const Interview = require('../models/Interview');
+const LiveInterview = require('../models/LiveInterview');
 const emailService = require('./emailService');
+const { decryptToken, buildMeetingLink } = require('../utils/meetingToken');
 
 let intervalId = null;
 
@@ -42,6 +44,63 @@ const runSchedulerCheck = async () => {
         interview.reminderSent = true;
         await interview.save();
         console.log(`[SCHEDULER] Marked interview ${interview._id} reminderSent as true.`);
+      }
+    }
+
+    // LiveInterview reminders (24 hours and 15 minutes before scheduledAt)
+    const reminderWindows = [
+      {
+        field: 'reminder24hSent',
+        label: '24 hours',
+        startMs: 23 * 60 * 60 * 1000 + 55 * 60 * 1000,
+        endMs: 24 * 60 * 60 * 1000 + 5 * 60 * 1000,
+      },
+      {
+        field: 'reminder15mSent',
+        label: '15 minutes',
+        startMs: 14 * 60 * 1000,
+        endMs: 16 * 60 * 1000,
+      },
+    ];
+
+    for (const win of reminderWindows) {
+      const start = new Date(now.getTime() + win.startMs);
+      const end = new Date(now.getTime() + win.endMs);
+      const liveMatches = await LiveInterview.find({
+        status: 'upcoming',
+        scheduledAt: { $gte: start, $lte: end },
+        [win.field]: { $ne: true },
+      }).select('+invitationTokenEncrypted');
+
+      for (const live of liveMatches) {
+        const rawToken = decryptToken(live.invitationTokenEncrypted);
+        const meetingLink = buildMeetingLink(live.meetingId, rawToken);
+        const recipients = new Map();
+        if (live.host?.email) {
+          recipients.set(live.host.email.toLowerCase(), { name: live.host.name, email: live.host.email });
+        }
+        if (live.candidate?.email) {
+          recipients.set(live.candidate.email.toLowerCase(), { name: live.candidate.name, email: live.candidate.email });
+        }
+        for (const p of live.participants || []) {
+          if (p.email) {
+            recipients.set(p.email.toLowerCase(), { name: p.name, email: p.email });
+          }
+        }
+
+        for (const recipient of recipients.values()) {
+          await emailService.sendLiveInterviewReminder({
+            toEmail: recipient.email,
+            recipientName: recipient.name,
+            interview: live,
+            meetingLink,
+            windowLabel: win.label,
+          });
+        }
+
+        live[win.field] = true;
+        await live.save();
+        console.log(`[SCHEDULER] Sent ${win.label} live interview reminder for ${live.meetingId}`);
       }
     }
   } catch (err) {

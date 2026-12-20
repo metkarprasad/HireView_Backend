@@ -2,28 +2,40 @@ const nodemailer = require('nodemailer');
 const fs = require('fs');
 const path = require('path');
 
-// Configure SMTP transporter if config is present, otherwise configure mock logging fallback
-const hasSmtpConfig = Boolean(
-  process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS
-);
+// Ensure backend .env is loaded even when emailService is imported outside server.js
+if (!process.env.SMTP_USER && !process.env.EMAIL_USER) {
+  require('dotenv').config({ path: path.resolve(__dirname, '..', '..', '.env') });
+}
+
+const stripQuotes = (val) => String(val || '').trim().replace(/^['"]|['"]$/g, '');
+
+// Support both SMTP_* and EMAIL_* environment variable conventions
+const rawSmtpHost = stripQuotes(process.env.SMTP_HOST || process.env.EMAIL_HOST || 'smtp.gmail.com');
+const rawSmtpUser = stripQuotes(process.env.SMTP_USER || process.env.EMAIL_USER);
+const rawPassInput = stripQuotes(process.env.SMTP_PASS || process.env.EMAIL_PASS);
+const rawSmtpPass = rawSmtpHost.toLowerCase().includes('gmail')
+  ? rawPassInput.replace(/\s+/g, '')
+  : rawPassInput;
+
+const hasSmtpConfig = Boolean(rawSmtpHost && rawSmtpUser && rawSmtpPass);
 
 let transporter = null;
 if (hasSmtpConfig) {
   transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: parseInt(process.env.SMTP_PORT || '587', 10),
-    secure: process.env.SMTP_SECURE === 'true', // true for 465, false for other ports
+    host: rawSmtpHost,
+    port: parseInt(process.env.SMTP_PORT || process.env.EMAIL_PORT || '587', 10),
+    secure: (process.env.SMTP_SECURE || process.env.EMAIL_SECURE) === 'true', // true for 465, false for other ports
     auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
+      user: rawSmtpUser,
+      pass: rawSmtpPass,
     },
   });
 
   // Verify SMTP configuration on startup so invalid credentials are surfaced immediately in logs
   transporter.verify().then(() => {
-    console.log(`[EMAIL READY] SMTP transporter verified (${process.env.SMTP_HOST})`);
+    console.log(`[EMAIL READY] SMTP transporter verified (${rawSmtpHost} as ${rawSmtpUser})`);
   }).catch((err) => {
-    console.error(`[EMAIL CONFIG ERROR] SMTP verification failed (${process.env.SMTP_HOST}):`, err.message);
+    console.error(`[EMAIL CONFIG ERROR] SMTP verification failed (${rawSmtpHost} as ${rawSmtpUser}):`, err.message);
   });
 }
 
@@ -54,22 +66,27 @@ ${content}
  * Deliver an email via configured SMTP transporter or fall back to local log file.
  * Returns structured delivery status so callers know if real SMTP delivery failed.
  */
-async function deliverEmail({ to, subject, text, html, label = 'email' }) {
+async function deliverEmail({ to, subject, text, html, attachments, label = 'email' }) {
   if (!transporter) {
     logEmailToFile(to, subject, text);
-    return { delivered: true, mode: 'mock', error: null };
+    return { delivered: false, mode: 'mock', error: 'SMTP is not configured on the server' };
   }
 
   try {
-    await transporter.sendMail({
-      from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'no-reply@hireview.com'}>`,
+    const info = await transporter.sendMail({
+      from: `"${process.env.SMTP_FROM_NAME || 'HireView'}" <${process.env.SMTP_FROM_EMAIL || rawSmtpUser || 'no-reply@hireview.com'}>`,
       to,
       subject,
       text,
       ...(html ? { html } : {}),
+      ...(attachments?.length ? { attachments } : {}),
     });
-    console.log(`[EMAIL SUCCESS] Sent ${label} to ${to}`);
-    return { delivered: true, mode: 'smtp', error: null };
+    const accepted = Array.isArray(info?.accepted) ? info.accepted : [];
+    if (accepted.length === 0) {
+      throw new Error('SMTP server did not accept any recipient address');
+    }
+    console.log(`[EMAIL SUCCESS] Sent ${label} to ${to} (messageId: ${info.messageId})`);
+    return { delivered: true, mode: 'smtp', messageId: info.messageId || null, error: null };
   } catch (err) {
     console.error(`[EMAIL ERROR] Failed to send ${label} to ${to}:`, err.message);
     logEmailToFile(to, subject, text);
@@ -333,6 +350,242 @@ const sendPasswordResetOtpEmail = async (toEmail, username, otp) => {
   });
 };
 
+const formatDateTimeInZone = (scheduledAt, timezone = 'UTC') => {
+  const dateObj = new Date(scheduledAt);
+  try {
+    const formattedDate = dateObj.toLocaleDateString('en-US', {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      timeZone: timezone || 'UTC',
+    });
+    const formattedTime = dateObj.toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: timezone || 'UTC',
+    });
+    return { formattedDate, formattedTime };
+  } catch {
+    return {
+      formattedDate: dateObj.toDateString(),
+      formattedTime: dateObj.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
+    };
+  }
+};
+
+const sendLiveInterviewInvitation = async ({
+  toEmail,
+  recipientName,
+  role = 'candidate',
+  interview,
+  meetingLink,
+  isReschedule = false,
+  icsContent,
+  googleCalendarUrl,
+}) => {
+  const { formattedDate, formattedTime } = formatDateTimeInZone(interview.scheduledAt, interview.timezone);
+  const subjectPrefix = isReschedule ? 'Updated Interview Schedule' : 'Interview Invitation';
+  const subject = `${subjectPrefix} – ${interview.title}`;
+
+  const roleNotice =
+    role === 'interviewer'
+      ? 'You are scheduled to host/conduct this live interview on HireView.'
+      : role === 'guest'
+      ? 'You have been invited as a participant to attend this live interview on HireView.'
+      : 'You have been invited to attend a live one-on-one interview on HireView.';
+
+  const textContent = [
+    `Hello ${recipientName || 'there'},`,
+    '',
+    isReschedule
+      ? `Please note that the schedule or details for "${interview.title}" have been updated.`
+      : roleNotice,
+    '',
+    'Interview Details:',
+    `- Interview Title: ${interview.title}`,
+    `- Type: ${interview.interviewType || 'Technical'}`,
+    `- Date: ${formattedDate}`,
+    `- Time: ${formattedTime} (${interview.timezone || 'UTC'})`,
+    `- Duration: ${interview.duration} minutes`,
+    `- Host / Interviewer: ${interview.host?.name || 'Assigned Interviewer'}`,
+    `- Candidate: ${interview.candidate?.name || 'Candidate'}`,
+    `- Meeting ID: ${interview.meetingId}`,
+    `- Meeting Link: ${meetingLink}`,
+    ...(interview.instructions ? [`- Instructions: ${interview.instructions}`] : []),
+    ...(googleCalendarUrl ? [`- Add to Google Calendar: ${googleCalendarUrl}`] : []),
+    '',
+    'Please join the meeting using the link above at the scheduled time.',
+    '',
+    'Regards,',
+    'HireView Team',
+  ].join('\n');
+
+  const htmlContent = `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 14px; background-color: #ffffff;">
+      <div style="border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px;">
+        <h2 style="color: #4f46e5; margin: 0; font-size: 22px; font-weight: 800;">HireView</h2>
+        <p style="color: #64748b; font-size: 13px; margin: 4px 0 0;">${isReschedule ? 'Updated Live Interview Schedule' : 'One-on-One Live Interview Invitation'}</p>
+      </div>
+
+      <p style="font-size: 15px; color: #1e293b; line-height: 1.6;">Hello <strong>${recipientName || 'there'}</strong>,</p>
+      <p style="font-size: 15px; color: #334155; line-height: 1.6;">
+        ${isReschedule ? `The schedule for <strong>${interview.title}</strong> has been updated. Please review the new details below.` : roleNotice}
+      </p>
+
+      <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #4f46e5; padding: 16px; margin: 20px 0; border-radius: 10px;">
+        <h3 style="margin: 0 0 12px; color: #0f172a; font-size: 15px;">Interview Details</h3>
+        <table style="width: 100%; font-size: 13px; border-collapse: collapse; color: #334155;">
+          <tr><td style="padding: 5px 0; font-weight: 600; width: 135px; color: #64748b;">Interview Title:</td><td style="padding: 5px 0; font-weight: 600;">${interview.title}</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Interview Type:</td><td style="padding: 5px 0;">${interview.interviewType || 'Technical'}</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Date:</td><td style="padding: 5px 0;">${formattedDate}</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Time:</td><td style="padding: 5px 0;">${formattedTime} (${interview.timezone || 'UTC'})</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Duration:</td><td style="padding: 5px 0;">${interview.duration} minutes</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Interviewer:</td><td style="padding: 5px 0;">${interview.host?.name || 'Assigned Interviewer'}</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Candidate:</td><td style="padding: 5px 0;">${interview.candidate?.name || 'Candidate'}</td></tr>
+          <tr><td style="padding: 5px 0; font-weight: 600; color: #64748b;">Meeting ID:</td><td style="padding: 5px 0; font-family: monospace;">${interview.meetingId}</td></tr>
+        </table>
+      </div>
+
+      ${
+        interview.instructions
+          ? `<div style="background-color: #eef2ff; border: 1px solid #c7d2fe; padding: 12px 14px; border-radius: 10px; margin-bottom: 20px;">
+               <p style="margin: 0 0 4px; font-size: 12px; font-weight: 700; color: #3730a3; text-transform: uppercase;">Instructions</p>
+               <p style="margin: 0; font-size: 13px; color: #312e81; line-height: 1.5;">${interview.instructions}</p>
+             </div>`
+          : ''
+      }
+
+      <div style="text-align: center; margin: 24px 0;">
+        <a href="${meetingLink}" style="display: inline-block; padding: 12px 26px; background-color: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px;">Join Meeting</a>
+        ${
+          googleCalendarUrl
+            ? `<a href="${googleCalendarUrl}" style="display: inline-block; margin-left: 10px; padding: 12px 20px; background-color: #f1f5f9; color: #0f172a; text-decoration: none; border-radius: 10px; font-weight: 600; font-size: 13px; border: 1px solid #cbd5e1;">Add to Google Calendar</a>`
+            : ''
+        }
+      </div>
+
+      <p style="font-size: 12px; color: #64748b; word-break: break-all;">
+        Direct Meeting Link: <a href="${meetingLink}" style="color: #4f46e5;">${meetingLink}</a>
+      </p>
+
+      <p style="font-size: 14px; color: #475569; margin-top: 24px;">Please join the meeting using the link above at the scheduled time.</p>
+      <p style="font-size: 14px; color: #64748b; margin-top: 16px;">Regards,<br/><strong>HireView Team</strong></p>
+    </div>
+  `;
+
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    attachments: icsContent
+      ? [
+          {
+            filename: `hireview-interview-${interview.meetingId}.ics`,
+            content: icsContent,
+            contentType: 'text/calendar; charset=utf-8; method=REQUEST',
+          },
+        ]
+      : undefined,
+    label: `live interview invitation (${role})`,
+  });
+};
+
+const sendLiveInterviewCancellation = async ({
+  toEmail,
+  recipientName,
+  interview,
+  icsContent,
+}) => {
+  const { formattedDate, formattedTime } = formatDateTimeInZone(interview.scheduledAt, interview.timezone);
+  const subject = `Interview Cancelled – ${interview.title}`;
+  const textContent = [
+    `Hello ${recipientName || 'there'},`,
+    '',
+    `The scheduled interview "${interview.title}" on ${formattedDate} at ${formattedTime} (${interview.timezone || 'UTC'}) has been cancelled.`,
+    '',
+    'If you have any questions, please reach out to your interview coordinator.',
+    '',
+    'Regards,',
+    'HireView Team',
+  ].join('\n');
+
+  const htmlContent = `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 14px; background-color: #ffffff;">
+      <h2 style="color: #e11d48; margin: 0 0 12px; font-size: 20px;">Interview Cancelled</h2>
+      <p style="font-size: 15px; color: #334155;">Hello <strong>${recipientName || 'there'}</strong>,</p>
+      <p style="font-size: 14px; color: #334155; line-height: 1.6;">
+        The live interview <strong>${interview.title}</strong> scheduled for <strong>${formattedDate}</strong> at <strong>${formattedTime} (${interview.timezone || 'UTC'})</strong> has been cancelled.
+      </p>
+      <p style="font-size: 13px; color: #64748b; margin-top: 24px;">Regards,<br/><strong>HireView Team</strong></p>
+    </div>
+  `;
+
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    attachments: icsContent
+      ? [
+          {
+            filename: `hireview-cancelled-${interview.meetingId}.ics`,
+            content: icsContent,
+            contentType: 'text/calendar; charset=utf-8; method=CANCEL',
+          },
+        ]
+      : undefined,
+    label: 'live interview cancellation',
+  });
+};
+
+const sendLiveInterviewReminder = async ({
+  toEmail,
+  recipientName,
+  interview,
+  meetingLink,
+  windowLabel = '15 minutes',
+}) => {
+  const { formattedDate, formattedTime } = formatDateTimeInZone(interview.scheduledAt, interview.timezone);
+  const subject = `Reminder: "${interview.title}" starts in ${windowLabel}`;
+  const textContent = [
+    `Hello ${recipientName || 'there'},`,
+    '',
+    `This is a reminder that your live interview "${interview.title}" is starting in ${windowLabel}.`,
+    `- Date: ${formattedDate}`,
+    `- Time: ${formattedTime} (${interview.timezone || 'UTC'})`,
+    `- Duration: ${interview.duration} minutes`,
+    `- Meeting Link: ${meetingLink}`,
+    '',
+    'Regards,',
+    'HireView Team',
+  ].join('\n');
+
+  const htmlContent = `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 14px; background-color: #ffffff;">
+      <h2 style="color: #4f46e5; margin: 0 0 12px; font-size: 20px;">Interview Reminder (${windowLabel})</h2>
+      <p style="font-size: 15px; color: #334155;">Hello <strong>${recipientName || 'there'}</strong>,</p>
+      <p style="font-size: 14px; color: #334155; line-height: 1.6;">
+        Your live interview <strong>${interview.title}</strong> is scheduled for <strong>${formattedDate}</strong> at <strong>${formattedTime} (${interview.timezone || 'UTC'})</strong>.
+      </p>
+      <div style="text-align: center; margin: 22px 0;">
+        <a href="${meetingLink}" style="display: inline-block; padding: 12px 24px; background-color: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 10px; font-weight: 700; font-size: 14px;">Join Meeting</a>
+      </div>
+      <p style="font-size: 13px; color: #64748b;">Regards,<br/><strong>HireView Team</strong></p>
+    </div>
+  `;
+
+  return deliverEmail({
+    to: toEmail,
+    subject,
+    text: textContent,
+    html: htmlContent,
+    label: `live interview reminder (${windowLabel})`,
+  });
+};
+
 module.exports = {
   sendInterviewReminder,
   sendInterviewConfirmation,
@@ -340,4 +593,7 @@ module.exports = {
   sendInterviewReschedule,
   sendVerificationEmail,
   sendPasswordResetOtpEmail,
+  sendLiveInterviewInvitation,
+  sendLiveInterviewCancellation,
+  sendLiveInterviewReminder,
 };

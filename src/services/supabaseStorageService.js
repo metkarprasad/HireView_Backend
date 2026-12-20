@@ -110,8 +110,67 @@ async function verifyStorageObjectExists({
   }
 }
 
+async function createSignedPlaybackUrl({
+  bucketName = STORAGE_CONFIG.DEFAULT_BUCKET,
+  storagePath,
+  expiresInSeconds = 3600,
+  downloadFileName = null,
+}) {
+  if (!supabaseClient || !storagePath) {
+    return null;
+  }
+
+  try {
+    const options = downloadFileName ? { download: downloadFileName } : undefined;
+    const { data, error } = await supabaseClient.storage
+      .from(bucketName)
+      .createSignedUrl(storagePath, expiresInSeconds, options);
+
+    if (error || !data?.signedUrl) {
+      return null;
+    }
+    return data.signedUrl;
+  } catch (err) {
+    console.warn(`[SUPABASE STORAGE] Signed playback URL warning for ${storagePath}:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * Upload an in-memory file buffer to Supabase Storage if configured.
+ * Returns the storage path on success, or null when unconfigured.
+ */
+async function uploadBufferObject({
+  bucketName = STORAGE_CONFIG.DEFAULT_BUCKET,
+  storagePath,
+  buffer,
+  contentType,
+}) {
+  if (!supabaseClient || !storagePath || !buffer) {
+    return null;
+  }
+  try {
+    const { error } = await supabaseClient.storage
+      .from(bucketName)
+      .upload(storagePath, buffer, {
+        contentType: contentType || 'application/octet-stream',
+        upsert: true,
+      });
+    if (error) {
+      console.warn(`[SUPABASE STORAGE] Buffer upload warning for ${storagePath}:`, error.message);
+      return null;
+    }
+    return storagePath;
+  } catch (err) {
+    console.warn(`[SUPABASE STORAGE] Buffer upload exception for ${storagePath}:`, err.message);
+    return null;
+  }
+}
+
 module.exports = {
   createSignedChunkUploadUrl,
   verifyStorageObjectExists,
+  createSignedPlaybackUrl,
+  uploadBufferObject,
   isSupabaseConfigured: () => !!supabaseClient,
 };

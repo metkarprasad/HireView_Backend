@@ -33,19 +33,32 @@ module.exports = (io) => {
     // Join an interview room
     socket.on('joinInterview', async ({ interviewId }) => {
       if (!interviewId) return;
-      socket.join(interviewId);
-      console.log(`Socket ${socket.id} joined interview ${interviewId}`);
       try {
         const query = { _id: interviewId };
         if (socket.user?.id) query.userId = socket.user.id;
         const interview = await Interview.findOne(query);
-        if (interview) {
-          emitToRoom(io, interviewId, 'attemptCreated', { 
-            id: interview._id,
-            endsAt: interview.endsAt,
-            interviewerConfig: interview.interviewerConfig 
-          });
+        if (!interview) return;
+
+        if (interview.status === 'completed') {
+          socket.emit('interviewCompleted', interview.overallFeedback || { status: 'completed' });
+          return;
         }
+
+        if (interview.status === 'cancelled' || interview.status === 'missed') {
+          socket.emit('interviewUnavailable', {
+            status: interview.status,
+            message: `This interview session is ${interview.status} and cannot be joined.`,
+          });
+          return;
+        }
+
+        socket.join(interviewId);
+        console.log(`Socket ${socket.id} joined interview ${interviewId}`);
+        emitToRoom(io, interviewId, 'attemptCreated', {
+          id: interview._id,
+          endsAt: interview.endsAt,
+          interviewerConfig: interview.interviewerConfig,
+        });
       } catch (err) {
         console.error('Error joining interview:', err);
       }
@@ -58,9 +71,26 @@ module.exports = (io) => {
         const query = { _id: interviewId };
         if (socket.user?.id) query.userId = socket.user.id;
         const interview = await Interview.findOne(query);
-        if (interview && interview.questions.length > 0) {
-          const firstQuestion = interview.questions[0];
-          emitToRoom(io, interviewId, 'question', firstQuestion);
+        if (!interview) return;
+
+        if (interview.status === 'completed') {
+          socket.emit('interviewCompleted', interview.overallFeedback || { status: 'completed' });
+          return;
+        }
+
+        if (interview.status === 'cancelled' || interview.status === 'missed') {
+          socket.emit('interviewUnavailable', {
+            status: interview.status,
+            message: `This interview session is ${interview.status} and cannot be started.`,
+          });
+          return;
+        }
+
+        if (interview.questions.length > 0) {
+          const activeQuestion =
+            interview.questions.find((q) => !q.answerText) ||
+            interview.questions[interview.questions.length - 1];
+          emitToRoom(io, interviewId, 'question', activeQuestion);
         }
       } catch (err) {
         console.error('Error starting interview:', err);
@@ -74,7 +104,7 @@ module.exports = (io) => {
       try {
         const query = { _id: interviewId };
         if (socket.user?.id) query.userId = socket.user.id;
-        const interview = await Interview.findOne(query);
+        const interview = await Interview.findOne(query).select('+resumeData.extractedText');
         if (!interview) return;
 
         if (interview.status === 'completed') {
@@ -91,6 +121,19 @@ module.exports = (io) => {
           feedback = await groqService.evaluateHRAnswer(
             currentQuestion.questionText,
             answer,
+            interview.difficulty
+          );
+        } else if (interview.interviewType === 'Resume') {
+          feedback = await groqService.evaluateResumeTurn(
+            {
+              phase: currentQuestion.phase || interview.currentPhase || 'basic_technical',
+              questionText: currentQuestion.questionText,
+              expectedAnswer: currentQuestion.expectedAnswer,
+              questionType: currentQuestion.questionType,
+              codingRequired: currentQuestion.codingRequired,
+            },
+            answer,
+            interview.technology,
             interview.difficulty
           );
         } else {
@@ -113,32 +156,47 @@ module.exports = (io) => {
         emitToRoom(io, interviewId, 'feedback', feedback);
 
         // Calculate next phase
-        let nextPhase;
+        const limit = interview.questionLimit || QUESTION_LIMIT || 5;
+        const currentTime = new Date();
+        const timeRemainingMs = (interview.endsAt ? interview.endsAt.getTime() : (interview.startedAt || interview.createdAt).getTime() + (interview.duration || 1) * 60 * 60 * 1000) - currentTime.getTime();
+        const timeRemaining = Math.max(0, timeRemainingMs / 60000); // in minutes
+
+        let shouldContinue = interview.questions.length < limit && timeRemaining > 0;
+        let resumeProg = null;
+
         if (interview.interviewType === 'HR') {
-          nextPhase = progressionService.calculateNextHRPhase(
+          interview.currentPhase = progressionService.calculateNextHRPhase(
             interview.currentPhase || 'greeting',
             feedback.score || 0,
             interview.questions.length,
             16
           );
+        } else if (interview.interviewType === 'Resume') {
+          resumeProg = progressionService.evaluateResumeProgression({
+            currentPhase: interview.currentPhase || 'greeting',
+            lastScore: feedback.score || 0,
+            lastAnswerText: answer,
+            questions: interview.questions,
+            startedAt: interview.startedAt || interview.createdAt,
+            endsAt: interview.endsAt,
+            durationHours: interview.duration || 0.5,
+            timeRemainingMinutes: timeRemaining,
+          });
+          shouldContinue = !resumeProg.shouldComplete;
+          if (shouldContinue) {
+            interview.currentPhase = resumeProg.nextStage;
+          }
         } else {
-          nextPhase = progressionService.calculateNextPhase(
+          interview.currentPhase = progressionService.calculateNextPhase(
             interview.currentPhase || 'fundamentals',
             feedback.score || 0,
             interview.questions.length,
             interview.difficulty,
-            QUESTION_LIMIT
+            limit
           );
         }
-        interview.currentPhase = nextPhase;
 
-        const currentTime = new Date();
-        const timeRemainingMs = (interview.endsAt ? interview.endsAt.getTime() : (interview.startedAt || interview.createdAt).getTime() + (interview.duration || 1) * 60 * 60 * 1000) - currentTime.getTime();
-        const timeRemaining = Math.max(0, timeRemainingMs / 60000); // in minutes
-
-        const limit = QUESTION_LIMIT || 5;
-
-        if (interview.questions.length < limit && timeRemaining > 0) {
+        if (shouldContinue) {
           // Get next adaptive question
           let nextQuestionData;
           if (interview.interviewType === 'HR') {
@@ -150,6 +208,24 @@ module.exports = (io) => {
               timeRemaining,
               0,
               interview.interviewerConfig?.style || 'Professional'
+            );
+          } else if (interview.interviewType === 'Resume') {
+            nextQuestionData = await groqService.generateResumeQuestion(
+              interview.resumeData?.parsedProfile || {},
+              interview.resumeData?.extractedText || '',
+              interview.difficulty,
+              interview.experience || 0,
+              interview.currentPhase,
+              interview.questions,
+              resumeProg?.remainingMinutes ?? timeRemaining,
+              interview.interviewerConfig?.style || 'Professional',
+              interview.resumeData?.focusAreas || [],
+              0,
+              {
+                isFollowUp: Boolean(resumeProg?.isFollowUp),
+                followUpMode: resumeProg?.followUpMode || 'none',
+                difficultyBand: resumeProg?.difficultyBand || 'intermediate',
+              }
             );
           } else {
             nextQuestionData = await groqService.generateQuestion(
@@ -198,7 +274,7 @@ module.exports = (io) => {
       try {
         const query = { _id: interviewId };
         if (socket.user?.id) query.userId = socket.user.id;
-        const interview = await Interview.findOne(query);
+        const interview = await Interview.findOne(query).select('+resumeData.extractedText');
         if (!interview) return;
 
         if (interview.status === 'completed') {
@@ -228,9 +304,28 @@ module.exports = (io) => {
         const timeRemainingMs = (interview.endsAt ? interview.endsAt.getTime() : (interview.startedAt || interview.createdAt).getTime() + (interview.duration || 1) * 60 * 60 * 1000) - currentTime.getTime();
         const timeRemaining = Math.max(0, timeRemainingMs / 60000); // in minutes
 
-        const limit = QUESTION_LIMIT || 5;
+        const limit = interview.questionLimit || QUESTION_LIMIT || 5;
+        let shouldContinue = interview.questions.length < limit && timeRemaining > 0;
+        let resumeProg = null;
 
-        if (interview.questions.length < limit && timeRemaining > 0) {
+        if (interview.interviewType === 'Resume') {
+          resumeProg = progressionService.evaluateResumeProgression({
+            currentPhase: interview.currentPhase || 'greeting',
+            lastScore: 75, // Move forward on skip without nagging follow-up
+            lastAnswerText: '[SKIPPED]',
+            questions: interview.questions,
+            startedAt: interview.startedAt || interview.createdAt,
+            endsAt: interview.endsAt,
+            durationHours: interview.duration || 0.5,
+            timeRemainingMinutes: timeRemaining,
+          });
+          shouldContinue = !resumeProg.shouldComplete;
+          if (shouldContinue) {
+            interview.currentPhase = resumeProg.nextStage;
+          }
+        }
+
+        if (shouldContinue) {
           let nextQuestionData;
           if (interview.interviewType === 'HR') {
             nextQuestionData = await groqService.generateHRQuestion(
@@ -241,6 +336,24 @@ module.exports = (io) => {
               timeRemaining,
               0,
               interview.interviewerConfig?.style || 'Professional'
+            );
+          } else if (interview.interviewType === 'Resume') {
+            nextQuestionData = await groqService.generateResumeQuestion(
+              interview.resumeData?.parsedProfile || {},
+              interview.resumeData?.extractedText || '',
+              interview.difficulty,
+              interview.experience || 0,
+              interview.currentPhase || 'introduction',
+              interview.questions,
+              resumeProg?.remainingMinutes ?? timeRemaining,
+              interview.interviewerConfig?.style || 'Professional',
+              interview.resumeData?.focusAreas || [],
+              0,
+              {
+                isFollowUp: false,
+                followUpMode: 'pivot_warmly',
+                difficultyBand: resumeProg?.difficultyBand || 'basic',
+              }
             );
           } else {
             nextQuestionData = await groqService.generateQuestion(
@@ -256,7 +369,13 @@ module.exports = (io) => {
           }
 
           interview.questions.push({
-            phase: interview.currentPhase || (interview.interviewType === 'HR' ? 'greeting' : 'fundamentals'),
+            phase:
+              interview.currentPhase ||
+              (interview.interviewType === 'HR'
+                ? 'greeting'
+                : interview.interviewType === 'Resume'
+                ? 'introduction_basic'
+                : 'fundamentals'),
             questionText: nextQuestionData.questionText || nextQuestionData,
             expectedAnswer: nextQuestionData.expectedAnswer || '',
             difficulty: nextQuestionData.difficulty || interview.difficulty,
@@ -287,7 +406,7 @@ module.exports = (io) => {
       try {
         const query = { _id: interviewId };
         if (socket.user?.id) query.userId = socket.user.id;
-        const interview = await Interview.findOne(query);
+        const interview = await Interview.findOne(query).select('+resumeData.extractedText');
         if (!interview) return;
 
         const overallReport = await finalizeInterviewCompletion(interview, socket.user?.id || interview.userId);
